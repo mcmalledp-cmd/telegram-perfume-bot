@@ -238,62 +238,30 @@ async def send_detail_text(message, blocks):
 
 
 def search_perfumes(user_text: str, df: pd.DataFrame):
-    query = normalize_text(user_text)
-
+    query = tidy_phrase(user_text)
     if not query:
         return []
 
     exact_matches = []
     partial_matches = []
 
-    searchable_columns = [
-        "perfume_name",
-        "brand",
-        "inspiration",
-        "top",
-        "middle",
-        "base",
-        "gender",
-        "ml",
-        "scent_family",
-    ]
-
     for _, row in df.iterrows():
-        perfume_name = normalize_text(
-            row.get("perfume_name", "")
-        )
-
+        perfume_name = tidy_phrase(row.get("perfume_name", ""))
         if not perfume_name:
             continue
 
-        searchable_text = " ".join(
-            normalize_text(row.get(column, ""))
-            for column in searchable_columns
-        )
-
         if query == perfume_name:
             exact_matches.append(row)
-        elif query in searchable_text:
+        elif (
+            name_matches(query, perfume_name)
+            or name_matches(query, row.get("inspiration", ""))
+        ):
             partial_matches.append(row)
 
-    if exact_matches:
-        return exact_matches[:MAX_RESULTS]
-
-    seen = set()
-    unique_rows = []
-
-    for row in partial_matches:
-        key = (
-            normalize_text(row.get("brand", "")),
-            normalize_text(row.get("perfume_name", "")),
-            normalize_text(row.get("ml", "")),
-        )
-
-        if key not in seen:
-            seen.add(key)
-            unique_rows.append(row)
-
-    return unique_rows[:MAX_RESULTS]
+    matches = exact_matches or partial_matches
+    if not matches:
+        matches = closest_name_products(query, df, ("perfume_name", "inspiration"))
+    return unique_products(matches)[:MAX_RESULTS]
 
 
 def looks_like_sentence(user_text: str, df: pd.DataFrame) -> bool:
@@ -303,13 +271,9 @@ def looks_like_sentence(user_text: str, df: pd.DataFrame) -> bool:
         return False
 
     # Names such as "I Want Choo" and "Stronger With You" are valid.
-    # Check each name field separately, not combined notes or descriptions.
     for column in ("perfume_name", "inspiration"):
-        if column in df.columns:
-            for value in df[column]:
-                known_name = normalize_text(value).replace("’", "'")
-                if known_name and query in known_name:
-                    return False
+        if column in df.columns and any(name_matches(user_text, value) for value in df[column]):
+            return False
 
     patterns = [
         r"^(?:please|hi|hello|hey)\b",
@@ -423,6 +387,66 @@ def name_matches(phrase, value):
     if not query or not name:
         return False
     return f" {query} " in f" {name} "
+
+
+def spelling_distance(query, name):
+    """Count edits, treating an adjacent letter swap as one edit."""
+    previous = list(range(len(name) + 1))
+    before_previous = None
+    for i, query_char in enumerate(query, start=1):
+        current = [i]
+        for j, name_char in enumerate(name, start=1):
+            cost = min(
+                previous[j] + 1,
+                current[j - 1] + 1,
+                previous[j - 1] + (query_char != name_char),
+            )
+            if i > 1 and j > 1 and query_char == name[j - 2] and query[i - 2] == name_char:
+                cost = min(cost, before_previous[j - 2] + 1)
+            current.append(cost)
+        before_previous, previous = previous, current
+    return previous[-1]
+
+
+def closest_name_products(query, df, columns):
+    letter_count = sum(character.isalnum() for character in query)
+    if letter_count < 4:
+        return []
+    max_edits = 2 if letter_count >= 9 else 1
+    word_count = len(query.split())
+
+    products_by_name = {}
+    for _, row in df.iterrows():
+        if not safe_str(row.get("perfume_name", "")):
+            continue
+        for column in columns:
+            name = tidy_phrase(row.get(column, ""))
+            if name:
+                products_by_name.setdefault(name, []).append(row)
+
+    scores = {}
+    for name in products_by_name:
+        words = name.split()
+        phrases = {name}
+        for start in range(len(words) - word_count + 1):
+            phrases.add(" ".join(words[start:start + word_count]))
+        distances = [
+            (spelling_distance(query, phrase), phrase != name)
+            for phrase in phrases
+            if abs(len(phrase) - len(query)) <= max_edits
+        ]
+        if distances:
+            score = min(distances)
+            if score[0] <= max_edits:
+                scores[name] = score
+
+    if not scores:
+        return []
+    best_score = min(scores.values())
+    # Several products can share one inspiration. Distinct names tied at the
+    # same score are ambiguous and should not be selected automatically.
+    best_names = [name for name, score in scores.items() if score == best_score]
+    return products_by_name[best_names[0]] if len(best_names) == 1 else []
 
 
 def named_products(text, df):
@@ -594,6 +618,10 @@ async def dynamic_faq(update, text, intent, df, state):
         rows = unique_products([row for _, row in df.iterrows()
                                 if name_matches(target, row.get("inspiration", ""))])[:MAX_RESULTS]
         if not rows:
+            rows = unique_products(closest_name_products(target, df, ("inspiration",)))[:MAX_RESULTS]
+            if rows:
+                target = safe_str(rows[0].get("inspiration", ""))
+        if not rows:
             state.pop("pending_faq", None)
             await reply_faq(message, 'No matching inspired perfumes were found. Please check the inspiration name and try again.')
             return
@@ -658,15 +686,18 @@ async def handle_message(
                 if not rows:
                     rows = unique_products([row for _, row in df.iterrows()
                                             if name_matches(text, row.get("perfume_name", ""))])
+                if not rows:
+                    rows = unique_products(
+                        closest_name_products(tidy_phrase(text), df, ("perfume_name",))
+                    )
                 await answer_product_faq(update.message, pending, rows, state)
-            return
-
-        if looks_like_sentence(text, df):
-            await send_name_only_instruction(update.message)
             return
 
         rows = search_perfumes(text, df)
         if not rows:
+            if looks_like_sentence(text, df):
+                await send_name_only_instruction(update.message)
+                return
             await reply_faq(
                 update.message,
                 '<b>No matches found.</b>\n\nPlease type only our perfume name or '
